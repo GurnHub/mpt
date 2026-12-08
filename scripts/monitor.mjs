@@ -11,6 +11,7 @@ const FROM = process.env.WATCH_FROM || '2027-01-01';
 const TO = process.env.WATCH_TO || '2027-01-07';
 const LABEL = process.env.ALERT_LABEL || 'ticket-alert';
 const BROKEN_LABEL = 'monitor-broken';
+const TRIGGER_LABEL = 'trigger-stopped';
 const REPO = process.env.GITHUB_REPOSITORY;
 const TOKEN = process.env.GITHUB_TOKEN;
 const QUERY = 'consulta-fechas-disponibles';
@@ -287,6 +288,49 @@ async function clearBroken() {
   await gh('PATCH', `/issues/${issue.number}`, { state: 'closed' });
 }
 
+/** How many completed runs before this one failed in a row (cancelled runs are skipped). */
+async function failedRunsBefore() {
+  const { workflow_runs: runs } = await gh('GET', '/actions/workflows/monitor.yml/runs?status=completed&per_page=10');
+  let n = 0;
+  for (const r of runs) {
+    if (String(r.id) === process.env.GITHUB_RUN_ID || r.conclusion === 'cancelled') continue;
+    if (r.conclusion !== 'failure') break;
+    n++;
+  }
+  return n;
+}
+
+/**
+ * Checks are started every 30 minutes by an external cron service. The
+ * scheduled run is the watchdog: if no externally started run has happened for
+ * TRIGGER_STALE_MINUTES it opens an issue. Any externally started run closes it.
+ */
+const TRIGGER_STALE_MINUTES = 120;
+async function watchTrigger() {
+  if (!TOKEN) return;
+  const event = process.env.GITHUB_EVENT_NAME;
+  if (event === 'workflow_dispatch') {
+    const issue = await openIssue(TRIGGER_LABEL);
+    if (!issue) return;
+    await gh('POST', `/issues/${issue.number}/comments`, { body: 'External trigger is running again.' });
+    await gh('PATCH', `/issues/${issue.number}`, { state: 'closed' });
+    return;
+  }
+  if (event !== 'schedule') return;
+  const { workflow_runs: runs } = await gh('GET', '/actions/workflows/monitor.yml/runs?event=workflow_dispatch&per_page=1');
+  const last = runs[0] ? new Date(runs[0].created_at) : null;
+  const minutes = last ? (Date.now() - last) / 60000 : Infinity;
+  console.log(`Last externally started run: ${last ? `${Math.round(minutes)} minutes ago` : 'never'}`);
+  if (minutes <= TRIGGER_STALE_MINUTES || (await openIssue(TRIGGER_LABEL))) return;
+  const when = last ? `since ${last.toISOString()}` : 'yet';
+  await gh('POST', '/issues', {
+    title: 'External trigger has stopped',
+    labels: [TRIGGER_LABEL],
+    body: `@${process.env.GITHUB_REPOSITORY_OWNER} no check has been started by the external cron service ${when}, so tickets are only being checked every 6 hours. Check the cron job and that its GitHub token has not expired.`,
+  }, { alreadyDone: () => openIssue(TRIGGER_LABEL) });
+  await push('Machu Picchu monitor: trigger stopped', `No externally started check ${when}.`);
+}
+
 // ---------- main ----------
 
 // Manual "test_push" run: send one notification and stop, without reading the site.
@@ -299,9 +343,8 @@ if (process.env.TEST_PUSH === 'true') {
   process.exit(sent ? 0 : 1);
 }
 
-// GitHub starts scheduled workflows far less often than the cron asks for, so a
-// scheduled run keeps checking on its own clock for LOOP_MINUTES and the next
-// run takes over when it ends. LOOP_MINUTES=0 means a single check.
+// LOOP_MINUTES > 0 keeps checking every CHECK_EVERY_SECONDS within one run;
+// 0 (the default) makes a single check.
 const LOOP_MS = Number(process.env.LOOP_MINUTES || 0) * 60_000;
 const EVERY_MS = Number(process.env.CHECK_EVERY_SECONDS || 300) * 1000;
 const BROKEN_AFTER = 3;
@@ -339,6 +382,8 @@ async function checkOnce() {
   await clearBroken();
 }
 
+await watchTrigger().catch(e => console.error('could not check the external trigger:', e.message));
+
 const deadline = Date.now() + LOOP_MS;
 let failures = 0;
 for (;;) {
@@ -353,7 +398,12 @@ for (;;) {
   } catch (e) {
     failures++;
     console.error(`CHECK FAILED (${failures} in a row):`, e);
-    if (failures === BROKEN_AFTER) {
+    // Count failures in earlier runs too, since a run usually makes one check.
+    const inARow = failures + (LOOP_MS ? 0 : await failedRunsBefore().catch(x => {
+      console.error('could not read earlier runs:', x.message);
+      return 0;
+    }));
+    if (inARow === BROKEN_AFTER || (LOOP_MS === 0 && inARow > BROKEN_AFTER)) {
       await reportBroken(e.stack || String(e)).catch(x => console.error('could not report failure:', x));
     }
   }

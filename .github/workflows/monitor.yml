@@ -1,28 +1,27 @@
 name: monitor
 on:
+  # Checks are started every 30 minutes by an external cron service calling
+  # the workflow_dispatch API. This schedule is a fallback check and a watchdog
+  # that opens an issue if those external starts stop.
   schedule:
-    # Each scheduled run checks every 15 minutes for about 3 hours
-    # (see CHECK_EVERY_SECONDS and LOOP_MINUTES).
-    # This cron only has to start the next run before the current one ends.
-    - cron: '*/15 * * * *'
+    - cron: '41 */6 * * *'
   workflow_dispatch:
     inputs:
       watch_from: { description: 'First date to watch (YYYY-MM-DD)', required: false }
       watch_to: { description: 'Last date to watch (YYYY-MM-DD)', required: false }
       alert_label: { description: 'Issue label for the alert (use "test-alert" for a dry run)', required: false }
       test_push: { description: 'Only send a test phone notification', type: boolean, required: false, default: false }
-      loop_minutes: { description: 'Keep checking for this many minutes (0 = check once)', required: false, default: '0' }
 permissions:
   contents: read
   issues: write
-# One scheduled run at a time; the next one waits and takes over when it ends.
-# Manual runs get their own group so they are not held up behind the loop.
+  actions: read
+# Never two checks at once; a newer start replaces one that is still waiting.
 concurrency:
-  group: monitor-${{ github.event_name }}
+  group: monitor
 jobs:
   check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 190
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
       - run: npm install --no-audit --no-fund --silent
@@ -34,8 +33,6 @@ jobs:
           WATCH_TO: ${{ inputs.watch_to }}
           ALERT_LABEL: ${{ inputs.alert_label }}
           TEST_PUSH: ${{ inputs.test_push }}
-          CHECK_EVERY_SECONDS: '900'
-          LOOP_MINUTES: ${{ github.event_name == 'schedule' && '170' || inputs.loop_minutes || '0' }}
       - if: failure()
         uses: actions/upload-artifact@v4
         with: { name: failure, path: out/, retention-days: 7, if-no-files-found: ignore }
