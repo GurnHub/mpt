@@ -1,10 +1,11 @@
 name: monitor
 on:
   schedule:
-    # Each scheduled run checks every 15 minutes for about 3 hours
-    # (see CHECK_EVERY_SECONDS and LOOP_MINUTES).
-    # This cron only has to start the next run before the current one ends.
-    - cron: '*/15 * * * *'
+    # Each scheduled run checks every 5 minutes for almost 6 hours, GitHub's
+    # job limit (see CHECK_EVERY_SECONDS and LOOP_MINUTES). The cron asks for
+    # a start every 5 minutes so that a run is usually queued to take over;
+    # GitHub starts far fewer than that.
+    - cron: '*/5 * * * *'
   workflow_dispatch:
     inputs:
       watch_from: { description: 'First date to watch (YYYY-MM-DD)', required: false }
@@ -22,7 +23,7 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 190
+    timeout-minutes: 360
     steps:
       - uses: actions/checkout@v4
       - run: npm install --no-audit --no-fund --silent
@@ -34,8 +35,8 @@ jobs:
           WATCH_TO: ${{ inputs.watch_to }}
           ALERT_LABEL: ${{ inputs.alert_label }}
           TEST_PUSH: ${{ inputs.test_push }}
-          CHECK_EVERY_SECONDS: '900'
-          LOOP_MINUTES: ${{ github.event_name == 'schedule' && '170' || inputs.loop_minutes || '0' }}
+          CHECK_EVERY_SECONDS: '300'
+          LOOP_MINUTES: ${{ github.event_name == 'schedule' && '350' || inputs.loop_minutes || '0' }}
       - if: failure()
         uses: actions/upload-artifact@v4
         with: { name: failure, path: out/, retention-days: 7, if-no-files-found: ignore }
